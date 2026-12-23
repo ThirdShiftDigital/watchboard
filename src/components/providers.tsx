@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState, type ReactNode } from "react";
 import { Toaster } from "sonner";
 import { useFollowToday } from "@/lib/store";
+import { useLiveRefresh } from "@/lib/live-refresh";
 
 export function AppProviders({ children }: { children: ReactNode }) {
   useFollowToday();
@@ -20,6 +21,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
 
   return (
     <QueryClientProvider client={client}>
+      <LiveRefresh />
       {children}
       <Toaster
         theme="dark"
@@ -31,4 +33,10 @@ export function AppProviders({ children }: { children: ReactNode }) {
       />
     </QueryClientProvider>
   );
+}
+
+/** Must sit inside QueryClientProvider. */
+function LiveRefresh() {
+  useLiveRefresh();
+  return null;
 }
