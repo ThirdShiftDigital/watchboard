@@ -1,4 +1,5 @@
 import { serializeRdoDays } from "@/lib/dates";
+import { markRosterSeedDone, shouldSeedRoster } from "@/lib/roster-seed";
 import { DEFAULT_ZONE_ORDER } from "@/lib/types";
 import type { OfficerRole } from "@/lib/types";
 
@@ -77,81 +78,47 @@ export async function seedSecondShiftRoster() {
         ${""},
         ${agencyId}
       )
-      on conflict (id) do update set
-        name = ${"Second Shift"},
-        agency_id = excluded.agency_id
+      on conflict (id) do nothing
     `;
     shift = { id: "second-shift" };
-  } else {
-    await sql`
-      update shifts
-      set name = ${"Second Shift"},
-          agency_id = ${agencyId},
-          min_working = ${10}
-      where id = ${shift.id}
-    `;
   }
+  // An existing Second Shift keeps its own settings (name, agency, min working).
 
   const shiftId = shift.id;
-  const existing = await sql<{ id: string; unit: string }>`
-    select id, unit from officers where shift_id = ${shiftId}
-  `;
-  const byUnit = new Map(existing.map((o) => [o.unit, o.id]));
   const taken = new Set(
     (await sql<{ id: string }>`select id from officers`).map((o) => o.id),
   );
-  const keep = new Set<string>();
 
-  for (const row of SECOND_SHIFT_ROSTER) {
-    const lastName = lastNameOf(row.name);
-    const rdo = serializeRdoDays(row.rdoDays);
-    const rankSort = Number(row.unit);
-    let id = byUnit.get(row.unit);
-    if (!id) {
-      const slug = lastName.toLowerCase().replace(/[^a-z0-9]/g, "") || `u${row.unit}`;
-      id = taken.has(slug) ? `ss-${row.unit}` : slug;
-      taken.add(id);
-      await sql`
-        insert into officers (id, name, unit, rank_sort, role, hire_date, tmt, radio_num, rdo_days, default_zone, last_name, shift_id)
-        values (
-          ${id},
-          ${row.name},
-          ${row.unit},
-          ${rankSort},
-          ${row.role},
-          ${row.hireDate},
-          ${row.tmt},
-          ${null},
-          ${rdo},
-          ${null},
-          ${lastName},
-          ${shiftId}
-        )
-      `;
-    } else {
-      await sql`
-        update officers
-        set name = ${row.name},
-            unit = ${row.unit},
-            rank_sort = ${rankSort},
-            role = ${row.role},
-            hire_date = ${row.hireDate},
-            tmt = ${row.tmt},
-            rdo_days = ${rdo},
-            default_zone = ${null},
-            last_name = ${lastName},
-            shift_id = ${shiftId}
-        where id = ${id}
-      `;
+  if (await shouldSeedRoster(sql, "second-shift", shiftId)) {
+    for (const row of SECOND_SHIFT_ROSTER) {
+      const lastName = lastNameOf(row.name);
+      const rdo = serializeRdoDays(row.rdoDays);
+      const rankSort = Number(row.unit);
+      {
+        let id = lastName.toLowerCase().replace(/[^a-z0-9]/g, "") || `u${row.unit}`;
+        if (taken.has(id)) id = `ss-${row.unit}`;
+        taken.add(id);
+        await sql`
+          insert into officers (id, name, unit, rank_sort, role, hire_date, tmt, radio_num, rdo_days, default_zone, last_name, shift_id)
+          values (
+            ${id},
+            ${row.name},
+            ${row.unit},
+            ${rankSort},
+            ${row.role},
+            ${row.hireDate},
+            ${row.tmt},
+            ${null},
+            ${rdo},
+            ${null},
+            ${lastName},
+            ${shiftId}
+          )
+          on conflict (id) do nothing
+        `;
+      }
     }
-    keep.add(id);
+    await markRosterSeedDone(sql, "second-shift");
   }
 
-  const drop = existing.filter((o) => !keep.has(o.id)).map((o) => o.id);
-  for (const id of drop) {
-    await sql`delete from zone_assignments where officer_id = ${id}`;
-    await sql`delete from time_off_requests where officer_id = ${id}`;
-    await sql`update staff_accounts set officer_id = null where officer_id = ${id}`;
-    await sql`delete from officers where id = ${id}`;
-  }
 }

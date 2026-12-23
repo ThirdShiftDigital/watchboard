@@ -19,6 +19,7 @@ import { isMissingTable, loadOverrides } from "@/lib/overrides-db";
 import { portalTimeOff, recordOffAudit, withAuditStamps } from "@/lib/off-audit";
 import { cleanDenialReason, decisionBlock, visibleDenialReason } from "@/lib/request-decision";
 import { authMiddleware } from "@/lib/auth/middleware";
+import { isUniqueViolation, rosterError } from "@/lib/roster-errors";
 import { requireCap, accessFor, officerPlacement } from "@/lib/staff";
 import { activeShiftIdFor, currentShiftFor, ensureShifts, loadShift, requireCurrentShift } from "@/lib/shifts";
 import {
@@ -937,12 +938,18 @@ export const toggleRdo = createServerFn({ method: "POST" })
     const next = officer.rdoDays.includes(data.weekday)
       ? officer.rdoDays.filter((d) => d !== data.weekday)
       : [...officer.rdoDays, data.weekday];
-    const { getSql } = await import("@/lib/db");
-    const sql = await getSql();
-    await sql`
-      update officers set rdo_days = ${serializeRdoDays(next)} where id = ${data.officerId}
-    `;
-    return { rdoDays: next };
+    const who = officer.name;
+    try {
+      const { getSql } = await import("@/lib/db");
+      const sql = await getSql();
+      await sql`
+        update officers set rdo_days = ${serializeRdoDays(next)} where id = ${data.officerId}
+      `;
+      return { rdoDays: next };
+    } catch (err) {
+      console.error("[roster] rdo failed", err instanceof Error ? err.message.slice(0, 200) : String(err));
+      throw rosterError("rdo", err, who);
+    }
   });
 
 export const setRdoDays = createServerFn({ method: "POST" })
@@ -960,12 +967,18 @@ export const setRdoDays = createServerFn({ method: "POST" })
     if (!officers.some((o) => o.id === data.officerId)) {
       throw new Error("Officer not found.");
     }
-    const { getSql } = await import("@/lib/db");
-    const sql = await getSql();
-    await sql`
-      update officers set rdo_days = ${serializeRdoDays(data.rdoDays)} where id = ${data.officerId}
-    `;
-    return { rdoDays: data.rdoDays };
+    const who = await officerNameFor(data.officerId);
+    try {
+      const { getSql } = await import("@/lib/db");
+      const sql = await getSql();
+      await sql`
+        update officers set rdo_days = ${serializeRdoDays(data.rdoDays)} where id = ${data.officerId}
+      `;
+      return { rdoDays: data.rdoDays };
+    } catch (err) {
+      console.error("[roster] rdo failed", err instanceof Error ? err.message.slice(0, 200) : String(err));
+      throw rosterError("rdo", err, who);
+    }
   });
 
 const officerInput = z.object({
@@ -979,7 +992,18 @@ const officerInput = z.object({
   defaultZone: z.string().max(24).nullable(),
 });
 
-function slugOfficerId(name: string, unit: string, taken: Set<string>): string {
+async function officerNameFor(id: string): Promise<string | null> {
+  try {
+    const { getSql } = await import("@/lib/db");
+    const sql = await getSql();
+    const rows = await sql<{ name: string }>`select name from officers where id = ${id}`;
+    return rows[0]?.name ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function slugOfficerId(name: string, unit: string, taken: Set<string>): string {
   const last = name
     .replace(/[.,]/g, " ")
     .trim()
@@ -1018,29 +1042,85 @@ export const createOfficer = createServerFn({ method: "POST" })
     }
     const name = displayOfficerName(data.name);
     const lastName = deriveLastName(name);
-    const id = slugOfficerId(name, unit, new Set(officers.map((o) => o.id)));
     const hireDate = data.hireDate && /^\d{4}-\d{2}-\d{2}$/.test(data.hireDate) ? data.hireDate : null;
     const { getSql } = await import("@/lib/db");
     const sql = await getSql();
-    await sql`
-      insert into officers (id, name, unit, rank_sort, role, hire_date, tmt, radio_num, rdo_days, default_zone, last_name, shift_id)
-      values (
-        ${id},
-        ${name},
-        ${unit},
-        ${rankSortFor(unit)},
-        ${data.role},
-        ${hireDate},
-        ${data.tmt},
-        ${data.radioNum},
-        ${serializeRdoDays(data.rdoDays)},
-        ${data.defaultZone},
-        ${lastName},
-        ${shift.id}
-      )
-    `;
-    return { id };
+    // Ids are unique across ALL shifts, not just this one.
+    return insertOfficerWithFreeId(sql, {
+      name,
+      unit,
+      lastName,
+      role: data.role,
+      hireDate,
+      tmt: data.tmt,
+      radioNum: data.radioNum,
+      rdoDays: serializeRdoDays(data.rdoDays),
+      defaultZone: data.defaultZone,
+      shiftId: shift.id,
+    });
   });
+
+type NewOfficerRow = {
+  name: string;
+  unit: string;
+  lastName: string;
+  role: string;
+  hireDate: string | null;
+  tmt: boolean;
+  radioNum: number | null;
+  rdoDays: string;
+  defaultZone: string | null;
+  shiftId: string;
+};
+
+type SqlTag = {
+  <T = Record<string, unknown>>(strings: TemplateStringsArray, ...values: unknown[]): Promise<T[]>;
+};
+
+/**
+ * Insert a new officer with an id no other officer uses on ANY shift (the id is
+ * the primary key of the whole officers table). If a concurrent add takes the
+ * id first, the unique violation is caught and the next suffix is tried.
+ */
+export async function insertOfficerWithFreeId(sql: SqlTag, row: NewOfficerRow): Promise<{ id: string }> {
+  let taken: Set<string>;
+  try {
+    taken = new Set((await sql<{ id: string }>`select id from officers`).map((o) => o.id));
+  } catch (err) {
+    console.error("[roster] add officer failed", err instanceof Error ? err.message.slice(0, 200) : String(err));
+    throw rosterError("add", err, row.name);
+  }
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const id = slugOfficerId(row.name, row.unit, taken);
+    try {
+      await sql`
+        insert into officers (id, name, unit, rank_sort, role, hire_date, tmt, radio_num, rdo_days, default_zone, last_name, shift_id)
+        values (
+          ${id},
+          ${row.name},
+          ${row.unit},
+          ${rankSortFor(row.unit)},
+          ${row.role},
+          ${row.hireDate},
+          ${row.tmt},
+          ${row.radioNum},
+          ${row.rdoDays},
+          ${row.defaultZone},
+          ${row.lastName},
+          ${row.shiftId}
+        )
+      `;
+      return { id };
+    } catch (err) {
+      if (!isUniqueViolation(err)) {
+        console.error("[roster] add officer failed", err instanceof Error ? err.message.slice(0, 200) : String(err));
+        throw rosterError("add", err, row.name);
+      }
+      taken.add(id);
+    }
+  }
+  throw new Error(`Couldn't add ${row.name}: that ID is already used, try again`);
+}
 
 export const updateOfficer = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
@@ -1058,24 +1138,30 @@ export const updateOfficer = createServerFn({ method: "POST" })
     const name = displayOfficerName(data.name);
     const lastName = deriveLastName(name);
     const hireDate = data.hireDate && /^\d{4}-\d{2}-\d{2}$/.test(data.hireDate) ? data.hireDate : null;
-    const { getSql } = await import("@/lib/db");
-    const sql = await getSql();
-    await sql`
-      update officers
-      set
-        name = ${name},
-        unit = ${unit},
-        rank_sort = ${rankSortFor(unit)},
-        role = ${data.role},
-        hire_date = ${hireDate},
-        tmt = ${data.tmt},
-        radio_num = ${data.radioNum},
-        rdo_days = ${serializeRdoDays(data.rdoDays)},
-        default_zone = ${data.defaultZone},
-        last_name = ${lastName}
-      where id = ${data.id}
-    `;
-    return { ok: true };
+    const who = name;
+    try {
+      const { getSql } = await import("@/lib/db");
+      const sql = await getSql();
+      await sql`
+        update officers
+        set
+          name = ${name},
+          unit = ${unit},
+          rank_sort = ${rankSortFor(unit)},
+          role = ${data.role},
+          hire_date = ${hireDate},
+          tmt = ${data.tmt},
+          radio_num = ${data.radioNum},
+          rdo_days = ${serializeRdoDays(data.rdoDays)},
+          default_zone = ${data.defaultZone},
+          last_name = ${lastName}
+        where id = ${data.id}
+      `;
+      return { ok: true };
+    } catch (err) {
+      console.error("[roster] update failed", err instanceof Error ? err.message.slice(0, 200) : String(err));
+      throw rosterError("update", err, who);
+    }
   });
 
 export const deleteOfficer = createServerFn({ method: "POST" })
@@ -1083,54 +1169,60 @@ export const deleteOfficer = createServerFn({ method: "POST" })
   .validator(z.object({ id: z.string().min(1) }))
   .handler(async ({ data, context }) => {
     await requireCap(context.userId, "manageRoster");
-    const { getSql } = await import("@/lib/db");
-    const sql = await getSql();
-    await sql`delete from zone_assignments where officer_id = ${data.id}`;
-    // Audit what goes with the officer (recorded before the rows disappear).
-    const gone = await sql<{ id: number; kind: string; start_date: string; end_date: string; status: string }>`
-      select id, kind, start_date, end_date, status from time_off_requests where officer_id = ${data.id}
-    `;
-    for (const r of gone) {
-      await recordOffAudit({
-        entityType: "request",
-        entityId: r.id,
-        officerId: data.id,
-        action: "removed",
-        actorUserId: context.userId,
-        before: { status: r.status, kind: r.kind, startDate: r.start_date, endDate: r.end_date },
-        summary: `Removed with the officer's roster entry (${r.kind} ${r.start_date})`,
+    const who = await officerNameFor(data.id);
+    try {
+      const { getSql } = await import("@/lib/db");
+      const sql = await getSql();
+      await sql`delete from zone_assignments where officer_id = ${data.id}`;
+      // Audit what goes with the officer (recorded before the rows disappear).
+      const gone = await sql<{ id: number; kind: string; start_date: string; end_date: string; status: string }>`
+        select id, kind, start_date, end_date, status from time_off_requests where officer_id = ${data.id}
+      `;
+      for (const r of gone) {
+        await recordOffAudit({
+          entityType: "request",
+          entityId: r.id,
+          officerId: data.id,
+          action: "removed",
+          actorUserId: context.userId,
+          before: { status: r.status, kind: r.kind, startDate: r.start_date, endDate: r.end_date },
+          summary: `Removed with the officer's roster entry (${r.kind} ${r.start_date})`,
+        });
+      }
+      const goneOverrides = await sql<{ id: number; officer_id: string; date: string; status: string; kind: string }>`
+        select id, officer_id, date, status, kind from duty_overrides
+        where officer_id = ${data.id}
+           or swap_group in (select swap_group from duty_overrides where officer_id = ${data.id} and swap_group is not null)
+      `.catch((err: unknown) => {
+        if (!isMissingTable(err)) throw err;
+        return [] as Array<{ id: number; officer_id: string; date: string; status: string; kind: string }>;
       });
-    }
-    const goneOverrides = await sql<{ id: number; officer_id: string; date: string; status: string; kind: string }>`
-      select id, officer_id, date, status, kind from duty_overrides
-      where officer_id = ${data.id}
-         or swap_group in (select swap_group from duty_overrides where officer_id = ${data.id} and swap_group is not null)
-    `.catch((err: unknown) => {
-      if (!isMissingTable(err)) throw err;
-      return [] as Array<{ id: number; officer_id: string; date: string; status: string; kind: string }>;
-    });
-    for (const o of goneOverrides) {
-      await recordOffAudit({
-        entityType: "override",
-        entityId: o.id,
-        officerId: o.officer_id,
-        action: "removed",
-        actorUserId: context.userId,
-        before: { date: o.date, status: o.status, kind: o.kind },
-        summary: `Removed with a deleted roster entry (${o.kind} ${o.status} ${o.date})`,
+      for (const o of goneOverrides) {
+        await recordOffAudit({
+          entityType: "override",
+          entityId: o.id,
+          officerId: o.officer_id,
+          action: "removed",
+          actorUserId: context.userId,
+          before: { date: o.date, status: o.status, kind: o.kind },
+          summary: `Removed with a deleted roster entry (${o.kind} ${o.status} ${o.date})`,
+        });
+      }
+      await sql`delete from time_off_requests where officer_id = ${data.id}`;
+      // Their overtime entries and both sides of any swap they were in.
+      await sql`
+        delete from duty_overrides
+        where officer_id = ${data.id}
+           or swap_group in (select swap_group from duty_overrides where officer_id = ${data.id} and swap_group is not null)
+      `.catch((err: unknown) => {
+        if (!isMissingTable(err)) throw err;
       });
+      await sql`delete from officers where id = ${data.id}`;
+      return { ok: true };
+    } catch (err) {
+      console.error("[roster] remove failed", err instanceof Error ? err.message.slice(0, 200) : String(err));
+      throw rosterError("remove", err, who);
     }
-    await sql`delete from time_off_requests where officer_id = ${data.id}`;
-    // Their overtime entries and both sides of any swap they were in.
-    await sql`
-      delete from duty_overrides
-      where officer_id = ${data.id}
-         or swap_group in (select swap_group from duty_overrides where officer_id = ${data.id} and swap_group is not null)
-    `.catch((err: unknown) => {
-      if (!isMissingTable(err)) throw err;
-    });
-    await sql`delete from officers where id = ${data.id}`;
-    return { ok: true };
   });
 
 export const getSchedule = createServerFn({ method: "POST" })

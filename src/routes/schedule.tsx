@@ -39,6 +39,8 @@ import { buildRdoPdf, shareRdoPdf, downloadRdoPdf } from "@/lib/rdo-pdf";
 
 export const Route = createFileRoute("/schedule")({ component: SchedulePage });
 
+type ScheduleData = Awaited<ReturnType<typeof getSchedule>>;
+
 async function invalidateRoster(queryClient: ReturnType<typeof useQueryClient>) {
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: ["schedule"] }),
@@ -73,10 +75,37 @@ function SchedulePage() {
   const toggle = useMutation({
     mutationFn: (input: { officerId: string; weekday: number }) =>
       toggleRdo({ data: input }),
-    onSuccess: async () => {
+    onMutate: async (input) => {
+      // Show the flipped RDO right away; rolled back if the save fails.
+      await queryClient.cancelQueries({ queryKey: ["schedule"] });
+      const previous = queryClient.getQueriesData<ScheduleData>({ queryKey: ["schedule"] });
+      queryClient.setQueriesData<ScheduleData>({ queryKey: ["schedule"] }, (old) =>
+        old
+          ? {
+              ...old,
+              officers: old.officers.map((o) =>
+                o.id === input.officerId
+                  ? {
+                      ...o,
+                      rdoDays: o.rdoDays.includes(input.weekday)
+                        ? o.rdoDays.filter((d) => d !== input.weekday)
+                        : [...o.rdoDays, input.weekday].sort((a, b) => a - b),
+                    }
+                  : o,
+              ),
+            }
+          : old,
+      );
+      return { previous };
+    },
+    onError: (err, _input, ctx) => {
+      for (const [key, data] of ctx?.previous ?? []) queryClient.setQueryData(key, data);
+      toast.error(err.message);
+    },
+    // Always re-read, success or failure, so the grid shows what is in the DB.
+    onSettled: async () => {
       await invalidateRoster(queryClient);
     },
-    onError: (err) => toast.error(err.message),
   });
 
   const data = scheduleQuery.data;
@@ -117,15 +146,19 @@ function SchedulePage() {
   });
 
   async function saveOfficer(payload: OfficerPayload) {
-    if (form && form !== "new") {
-      await updateOfficer({ data: { id: form.id, ...payload } });
-      toast.success("Officer updated");
-    } else {
-      await createOfficer({ data: payload });
-      toast.success("Officer onboarded");
+    try {
+      if (form && form !== "new") {
+        await updateOfficer({ data: { id: form.id, ...payload } });
+        toast.success("Officer updated");
+      } else {
+        await createOfficer({ data: payload });
+        toast.success("Officer onboarded");
+      }
+      setForm(null);
+    } finally {
+      // Success or failure: show what is actually in the DB.
+      await invalidateRoster(queryClient);
     }
-    await invalidateRoster(queryClient);
-    setForm(null);
   }
 
   return (
@@ -388,10 +421,17 @@ function SchedulePage() {
             form === "new"
               ? undefined
               : async () => {
-                  await deleteOfficer({ data: { id: form.id } });
-                  await invalidateRoster(queryClient);
-                  setForm(null);
-                  toast.success("Removed from roster");
+                  try {
+                    await deleteOfficer({ data: { id: form.id } });
+                    setForm(null);
+                    toast.success("Removed from roster");
+                  } catch (err) {
+                    toast.error(
+                      err instanceof Error ? err.message : "Couldn't remove that officer. Please try again.",
+                    );
+                  } finally {
+                    await invalidateRoster(queryClient);
+                  }
                 }
           }
         />
