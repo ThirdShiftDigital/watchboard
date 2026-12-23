@@ -10,6 +10,7 @@ import { CalendarBanner } from "@/components/calendar-banner";
 import { OfficerForm, type OfficerPayload } from "@/components/officer-form";
 import { RequestForm } from "@/components/request-form";
 import { ShiftHoursForm } from "@/components/shift-hours-form";
+import { RosterSortControl } from "@/components/roster-sort-control";
 import { OverrideSheet } from "@/components/override-sheet";
 import { SwapsFold } from "@/components/swaps-fold";
 import { Badge } from "@/components/ui/badge";
@@ -326,6 +327,10 @@ function SchedulePage() {
 
       {canEdit && data?.shift ? (
         <ShiftHoursFold shift={data.shift} />
+      ) : null}
+
+      {data?.canSetRosterSort && data.shift ? (
+        <RosterSortControl shiftId={data.shift.id} value={data.shift.rosterSort ?? "unit"} />
       ) : null}
 
       {scheduleQuery.isLoading ? (

@@ -14,6 +14,7 @@ import type {
 } from "@/lib/types";
 import { buildRows, deriveLastName, leaveEventDescription, leaveEventSummary, statusForOfficer } from "@/lib/watch-logic";
 import { applySeniority, normalizeZoneOrder, sortRoster } from "@/lib/types";
+import { sortRosterBy } from "@/lib/roster-sort";
 import { requestForBlock } from "@/lib/access";
 import { isMissingTable, loadOverrides } from "@/lib/overrides-db";
 import { portalTimeOff, recordOffAudit, withAuditStamps } from "@/lib/off-audit";
@@ -127,7 +128,10 @@ async function loadOfficers(shiftId: string) {
     where shift_id = ${shiftId}
     order by rank_sort asc, unit asc
   `;
-  return sortRoster(applySeniority(rows.map(mapOfficer)));
+  const officers = sortRoster(applySeniority(rows.map(mapOfficer)));
+  // Shift roster sort chosen by the shift's commander (unit number by default).
+  const { loadRosterSort } = await import("@/lib/roster-sort.server");
+  return sortRosterBy(officers, await loadRosterSort(shiftId));
 }
 
 async function loadRequests(shiftId: string) {
@@ -1261,6 +1265,7 @@ export const getSchedule = createServerFn({ method: "POST" })
       minWorking: shift.minWorking,
       shift,
       agency,
+      canSetRosterSort: await rosterSortAllowed(context.userId, shift),
     };
   });
 
@@ -1481,3 +1486,35 @@ export const returnToDuty = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator(z.object({ id: z.number().int().positive(), returnDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) }))
   .handler(({ data, context }) => returnToDutyFor(context.userId, data));
+
+async function rosterSortAllowed(userId: string, shift: { id: string; agencyId?: string }) {
+  const { rosterSortActor } = await import("@/lib/roster-sort.server");
+  const { canSetRosterSort } = await import("@/lib/roster-sort");
+  if (!shift.id) return false;
+  return canSetRosterSort(await rosterSortActor(userId), { id: shift.id, agencyId: shift.agencyId ?? null });
+}
+
+export const ROSTER_SORT_DENIED = "Only the shift commander can change the roster sort.";
+
+/** Commander sets the shift's roster order. Server checks who and the allowlist. */
+export async function setRosterSortFor(userId: string, data: { sort: unknown }) {
+  const { isRosterSortChoice, canSetRosterSort } = await import("@/lib/roster-sort");
+  const { rosterSortActor } = await import("@/lib/roster-sort.server");
+  const shift = await requireCurrentShift(userId);
+  const actor = await rosterSortActor(userId);
+  if (!canSetRosterSort(actor, { id: shift.id, agencyId: shift.agencyId ?? null })) {
+    throw new Error(ROSTER_SORT_DENIED);
+  }
+  if (!isRosterSortChoice(data.sort)) {
+    throw new Error("Pick Seniority or Unit number.");
+  }
+  const { getSql } = await import("@/lib/db");
+  const sql = await getSql();
+  await sql`update shifts set roster_sort = ${data.sort} where id = ${shift.id}`;
+  return { sort: data.sort, shiftId: shift.id };
+}
+
+export const setRosterSort = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((input: { sort: string }) => input)
+  .handler(({ data, context }) => setRosterSortFor(context.userId, data ?? { sort: undefined }));

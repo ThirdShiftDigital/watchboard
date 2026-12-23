@@ -340,6 +340,8 @@ export type Shift = {
   calendarFeedUrl: string;
   googleCalendar?: boolean;
   agencyId?: string;
+  /** Shift roster order: unit (default) or seniority. */
+  rosterSort?: "seniority" | "unit";
 };
 
 export function shiftHoursLabel(shift: Pick<Shift, "startTime" | "endTime">): string {
