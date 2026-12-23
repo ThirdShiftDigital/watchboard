@@ -340,7 +340,7 @@ export type Shift = {
   calendarFeedUrl: string;
   googleCalendar?: boolean;
   agencyId?: string;
-  /** Shift roster order: seniority (default) or unit. */
+  /** Shift roster order: unit (default) or seniority. */
   rosterSort?: "seniority" | "unit";
 };
 

@@ -330,7 +330,7 @@ function SchedulePage() {
       ) : null}
 
       {data?.canSetRosterSort && data.shift ? (
-        <RosterSortControl shiftId={data.shift.id} value={data.shift.rosterSort ?? "seniority"} />
+        <RosterSortControl shiftId={data.shift.id} value={data.shift.rosterSort ?? "unit"} />
       ) : null}
 
       {scheduleQuery.isLoading ? (

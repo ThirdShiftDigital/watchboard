@@ -1,16 +1,16 @@
 /** Server-only helpers for the shift roster sort. */
 import { parseRosterSort, type RosterSort, type RosterSortActor } from "@/lib/roster-sort";
 
-/** Read shifts.roster_sort; missing column / shift = seniority. */
+/** Read shifts.roster_sort; missing column / shift = unit. */
 export async function loadRosterSort(shiftId: string): Promise<RosterSort> {
-  if (!shiftId) return "seniority";
+  if (!shiftId) return "unit";
   try {
     const { getSql } = await import("@/lib/db");
     const sql = await getSql();
     const rows = await sql<{ roster_sort: string | null }>`select roster_sort from shifts where id = ${shiftId}`;
     return parseRosterSort(rows[0]?.roster_sort);
   } catch {
-    return "seniority";
+    return "unit";
   }
 }
 

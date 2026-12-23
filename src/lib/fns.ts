@@ -129,7 +129,7 @@ async function loadOfficers(shiftId: string) {
     order by rank_sort asc, unit asc
   `;
   const officers = sortRoster(applySeniority(rows.map(mapOfficer)));
-  // Shift roster sort chosen by the shift's commander (seniority by default).
+  // Shift roster sort chosen by the shift's commander (unit number by default).
   const { loadRosterSort } = await import("@/lib/roster-sort.server");
   return sortRosterBy(officers, await loadRosterSort(shiftId));
 }

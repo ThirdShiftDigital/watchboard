@@ -37,8 +37,38 @@ const roster: Officer[] = [
   o({ id: "tie-a", unit: "212", name: "A TIE", lastName: "TIE", hireDate: "2020-01-01" }),
 ];
 
-test("seniority: earliest hire date first, across ranks", () => {
-  assert.deepEqual(ids(sortRosterBy(roster, "seniority")), ["sgt", "lt", "mid", "tie-a", "tie-b", "new", "nodate"]);
+test("seniority: supervisors first, then deputies by earliest hire date", () => {
+  assert.deepEqual(ids(sortRosterBy(roster, "seniority")), ["lt", "sgt", "mid", "tie-a", "tie-b", "new", "nodate"]);
+});
+
+test("seniority: supervisors by rank (LT, SGT, CPL), even if hired later", () => {
+  const xs = [
+    o({ id: "dep-old", unit: "230", hireDate: "2001-01-01" }),
+    o({ id: "fto-old", unit: "231", role: "fto", hireDate: "2002-01-01" }),
+    o({ id: "cpl", unit: "207", role: "cpl", hireDate: "2024-07-29" }),
+    o({ id: "sgt", unit: "206", role: "sgt", hireDate: "2020-01-01" }),
+    o({ id: "lt", unit: "205", role: "lt", hireDate: "2022-01-01" }),
+  ];
+  assert.deepEqual(ids(sortRosterBy(xs, "seniority")), ["lt", "sgt", "cpl", "dep-old", "fto-old"]);
+});
+
+test("seniority: same supervisor rank orders by hire date, earliest first; no hire date last in rank", () => {
+  const xs = [
+    o({ id: "cpl-late", unit: "207", role: "cpl", hireDate: "2018-10-22" }),
+    o({ id: "cpl-none", unit: "203", role: "cpl", hireDate: null }),
+    o({ id: "cpl-early", unit: "208", role: "cpl", hireDate: "2017-10-01" }),
+    o({ id: "sgt", unit: "206", role: "sgt", hireDate: "2023-01-01" }),
+    o({ id: "dep", unit: "211", hireDate: "2013-01-16" }),
+  ];
+  assert.deepEqual(ids(sortRosterBy(xs, "seniority")), ["sgt", "cpl-early", "cpl-late", "cpl-none", "dep"]);
+});
+
+test("seniority: supervisor with no hire date stays above deputies", () => {
+  const xs = [
+    o({ id: "dep", unit: "211", hireDate: "2013-01-16" }),
+    o({ id: "sgt-none", unit: "206", role: "sgt", hireDate: null }),
+  ];
+  assert.deepEqual(ids(sortRosterBy(xs, "seniority")), ["sgt-none", "dep"]);
 });
 
 test("seniority: no hire date goes last, even with a low unit", () => {
@@ -85,16 +115,16 @@ test("sorting does not mutate input", () => {
   assert.deepEqual(roster, copy);
 });
 
-test("stored value parsing falls back to seniority", () => {
+test("stored value parsing: null / unset falls back to unit (the default)", () => {
   assert.equal(parseRosterSort("seniority"), "seniority");
   assert.equal(parseRosterSort("unit"), "unit");
-  assert.equal(parseRosterSort(null), "seniority");
-  assert.equal(parseRosterSort(undefined), "seniority");
-  assert.equal(parseRosterSort(""), "seniority");
-  assert.equal(parseRosterSort("default"), "seniority");
-  assert.equal(parseRosterSort("SENIORITY"), "seniority");
-  assert.equal(parseRosterSort("name; drop table"), "seniority");
-  assert.equal(parseRosterSort(3), "seniority");
+  assert.equal(parseRosterSort(null), "unit");
+  assert.equal(parseRosterSort(undefined), "unit");
+  assert.equal(parseRosterSort(""), "unit");
+  assert.equal(parseRosterSort("default"), "unit");
+  assert.equal(parseRosterSort("SENIORITY"), "unit");
+  assert.equal(parseRosterSort("name; drop table"), "unit");
+  assert.equal(parseRosterSort(3), "unit");
 });
 
 test("allowlist validation", () => {

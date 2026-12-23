@@ -1,10 +1,12 @@
 /**
  * Shift-level roster sort (shifts.roster_sort). The shift's commander picks
- * "seniority" (earliest hire date first) or "unit" (lowest unit number first).
- * Unset / unknown = "seniority" (the default): earliest hire date first.
+ * "seniority" or "unit" (lowest unit number first).
+ * Seniority: supervisors first by rank (LT, SGT, CPL), same rank by hire date;
+ * then FTOs / deputies by hire date. No hire date goes last within its group.
+ * Unset / unknown = "unit" (the default).
  * Pure and client-safe.
  */
-import type { Officer } from "@/lib/types";
+import { isBelowCpl, roleRank, type Officer } from "./types.ts";
 
 export const ROSTER_SORTS = ["seniority", "unit"] as const;
 export type RosterSort = (typeof ROSTER_SORTS)[number];
@@ -12,7 +14,7 @@ export type RosterSort = (typeof ROSTER_SORTS)[number];
 export const ROSTER_SORT_CHOICES = ROSTER_SORTS;
 
 export function parseRosterSort(value: unknown): RosterSort {
-  return value === "unit" ? "unit" : "seniority";
+  return value === "seniority" ? "seniority" : "unit";
 }
 
 export function isRosterSortChoice(value: unknown): value is RosterSort {
@@ -49,13 +51,30 @@ function byName(a: Officer, b: Officer): number {
 }
 
 /** Earliest hire date first; no / invalid hire date last; ties by unit, then name. */
-export function compareSeniority(a: Officer, b: Officer): number {
+function compareHireDate(a: Officer, b: Officer): number {
   const ha = hireKey(a.hireDate);
   const hb = hireKey(b.hireDate);
   if (ha && hb && ha !== hb) return ha < hb ? -1 : 1;
   if (ha && !hb) return -1;
   if (!ha && hb) return 1;
   return compareUnit(a.unit, b.unit) || byName(a, b);
+}
+
+/**
+ * Supervisors (LT, SGT, CPL) first by rank, highest first (same order as the
+ * old roster: roleRank). Same rank: earliest hire date first, no hire date
+ * last. Then FTOs / deputies, earliest hire date first, no hire date last.
+ * Ties by unit, then name.
+ */
+export function compareSeniority(a: Officer, b: Officer): number {
+  const aSup = !isBelowCpl(a.role);
+  const bSup = !isBelowCpl(b.role);
+  if (aSup !== bSup) return aSup ? -1 : 1;
+  if (aSup) {
+    const byRank = roleRank(a.role) - roleRank(b.role);
+    if (byRank !== 0) return byRank;
+  }
+  return compareHireDate(a, b);
 }
 
 /** Lowest unit first; ties by name. */

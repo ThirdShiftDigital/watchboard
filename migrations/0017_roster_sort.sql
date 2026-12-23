@@ -1,6 +1,8 @@
 -- Shift roster sort: the shift's commander picks how the roster is ordered.
---   null / 'seniority' = Seniority: earliest hire date first; no hire date last; ties by unit
---   'unit'             = Unit number: lowest unit number first
+--   null / 'unit'      = Unit number (default): lowest unit number first
+--   'seniority'        = Seniority: supervisors first by rank (LT, SGT, CPL), same rank by
+--                        hire date; then FTOs / deputies by hire date; no hire date last
+--                        within its group; ties by unit, then name
 -- Idempotent: safe to re-run by hand in the Supabase SQL editor. The app also
 -- adds the column at startup (src/lib/schema-ensure.ts).
 
