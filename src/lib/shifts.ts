@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { authMiddleware } from "@/lib/auth/middleware";
 import { ensureTables, requireCap, accessFor } from "@/lib/staff";
+import { parseRosterSort } from "@/lib/roster-sort";
 import { currentAgencyIdFor, ensureAgencies } from "@/lib/agencies";
 import {
   DEFAULT_ZONE_ORDER,
@@ -27,6 +28,7 @@ type ShiftRow = {
   calendar_feed_url: string;
   agency_id: string | null;
   google_calendar?: boolean | null;
+  roster_sort?: string | null;
 };
 
 export function mapShift(row: ShiftRow): Shift {
@@ -49,6 +51,7 @@ export function mapShift(row: ShiftRow): Shift {
     calendarFeedUrl: row.calendar_feed_url ?? "",
     googleCalendar: Boolean(row.google_calendar),
     agencyId: row.agency_id ?? undefined,
+    rosterSort: parseRosterSort(row.roster_sort),
   };
 }
 
@@ -166,13 +169,13 @@ export async function listShiftRows(agencyId?: string): Promise<Shift[]> {
   const sql = await getSql();
   const rows = agencyId
     ? await sql<ShiftRow>`
-        select id, name, start_time, end_time, effective_date, min_working, zone_order, calendar_feed_url, agency_id, google_calendar
+        select id, name, start_time, end_time, effective_date, min_working, zone_order, calendar_feed_url, agency_id, google_calendar, roster_sort
         from shifts
         where agency_id = ${agencyId} or agency_id is null
         order by start_time asc, name asc
       `
     : await sql<ShiftRow>`
-        select id, name, start_time, end_time, effective_date, min_working, zone_order, calendar_feed_url, agency_id, google_calendar
+        select id, name, start_time, end_time, effective_date, min_working, zone_order, calendar_feed_url, agency_id, google_calendar, roster_sort
         from shifts
         order by start_time asc, name asc
       `;
@@ -184,7 +187,7 @@ export async function loadShift(id: string): Promise<Shift | null> {
   const { getSql } = await import("@/lib/db");
   const sql = await getSql();
   const rows = await sql<ShiftRow>`
-    select id, name, start_time, end_time, effective_date, min_working, zone_order, calendar_feed_url, agency_id, google_calendar
+    select id, name, start_time, end_time, effective_date, min_working, zone_order, calendar_feed_url, agency_id, google_calendar, roster_sort
     from shifts
     where id = ${id}
   `;

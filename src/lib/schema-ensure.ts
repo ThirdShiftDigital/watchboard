@@ -71,6 +71,8 @@ export async function ensureLateSchema(sql: {
         execute 'revoke all on sequence off_audit_id_seq from authenticated';
       end if;
     end $$`,
+    // 0017 — shift roster sort (seniority | unit); null = seniority
+    `alter table shifts add column if not exists roster_sort text`,
   ];
   for (const text of statements) {
     try {
