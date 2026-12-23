@@ -482,6 +482,7 @@ function RequestCard({
           {req.createdAt ? (
             <p className="mt-1 text-xs text-subtle">Submitted {formatStamp(req.createdAt)}</p>
           ) : null}
+          {req.submittedBy ? <p className="mt-1 text-xs text-primary">{req.submittedBy}</p> : null}
           {req.reason ? <p className="mt-1 text-sm text-subtle">{req.reason}</p> : null}
           {req.status === "denied" && req.denialReason ? (
             <p className="mt-1 text-sm text-destructive">Denied: {req.denialReason}</p>

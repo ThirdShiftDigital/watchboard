@@ -15,9 +15,9 @@ import type {
 import { buildRows, deriveLastName, leaveEventDescription, leaveEventSummary, statusForOfficer } from "@/lib/watch-logic";
 import { applySeniority, normalizeZoneOrder, sortRoster } from "@/lib/types";
 import { sortRosterBy } from "@/lib/roster-sort";
-import { requestForBlock } from "@/lib/access";
+import { defaultCapsFor, requestForBlock } from "@/lib/access";
 import { isMissingTable, loadOverrides } from "@/lib/overrides-db";
-import { portalTimeOff, recordOffAudit, withAuditStamps } from "@/lib/off-audit";
+import { portalTimeOff, recordOffAudit, withActingNotes, withAuditStamps } from "@/lib/off-audit";
 import { cleanDenialReason, decisionBlock, visibleDenialReason } from "@/lib/request-decision";
 import { authMiddleware } from "@/lib/auth/middleware";
 import { isUniqueViolation, rosterError } from "@/lib/roster-errors";
@@ -425,7 +425,11 @@ function hideOthersReasons(
 
 export const listRequests = createServerFn({ method: "GET" })
   .middleware([authMiddleware])
-  .handler(async ({ context }) => {
+  .handler(({ context }) => listRequestsFor(context.userId));
+
+export async function listRequestsFor(userId: string) {
+  const context = { userId };
+  {
     // Full list (with reasons) is the Requests page — approvers only.
     const access = await requireCap(context.userId, "approveRequests");
     const shift = await currentShiftFor(context.userId);
@@ -433,18 +437,30 @@ export const listRequests = createServerFn({ method: "GET" })
       loadRequests(shift.id),
       loadOfficers(shift.id),
     ]);
-    const requests = await withAuditStamps(access, shift.id, "request", rawRequests);
+    const requests = await withActingNotes(await withAuditStamps(access, shift.id, "request", rawRequests));
     return { requests, officers, googleCalendar: Boolean(shift.googleCalendar) };
-  });
+  }
+}
 
 export const getOfficerPortal = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
-  .validator(z.object({ officerId: z.string().min(1).optional() }))
-  .handler(async ({ data, context }) => {
+  .validator(z.object({ officerId: z.string().min(1).optional(), actingOfficerId: z.string().min(1).optional() }))
+  .handler(({ data, context }) => getOfficerPortalFor(context.userId, data));
+
+export async function getOfficerPortalFor(
+  userId: string,
+  data: { officerId?: string; actingOfficerId?: string },
+) {
+  const context = { userId };
+  {
     await ensureShifts();
     const access = await accessFor(context.userId);
     const today = todayISO();
     const weekStart = startOfWeek(today);
+    // Owner "Act as officer": validated server-side; the portal then answers
+    // exactly as it would for that officer (officer-level view).
+    const { resolveActingOfficer } = await import("@/lib/act-as.server");
+    const acting = await resolveActingOfficer(context.userId, data.actingOfficerId);
     if (access.unassigned) {
       // Awaiting assignment: no roster, no calendar, nothing to request against.
       return {
@@ -463,17 +479,20 @@ export const getOfficerPortal = createServerFn({ method: "POST" })
     const officers = await loadOfficers(shift.id);
     // Only approvers may look at another officer's page; everyone else sees the
     // roster name their login is tied to (linkMyOfficer checks the shift).
-    const officerId =
-      access.officerId ?? (access.caps.approveRequests ? (data.officerId ?? null) : null);
+    const officerId = acting
+      ? acting.id
+      : (access.officerId ?? (access.caps.approveRequests ? (data.officerId ?? null) : null));
+    // While acting, use the officer role's default capabilities for this view.
+    const viewCaps = acting ? defaultCapsFor("officer") : access.caps;
     const fullCalendar = await fetchCalendar(
       officers,
       weekStart,
       addDays(weekStart, 27),
       shift,
-      access.caps.editWatch,
+      viewCaps.editWatch,
     );
     // Without shift-calendar access, only events about the viewer's own officer.
-    const calendar = access.caps.viewCalendar
+    const calendar = viewCaps.viewCalendar
       ? fullCalendar
       : {
           ...fullCalendar,
@@ -518,8 +537,9 @@ export const getOfficerPortal = createServerFn({ method: "POST" })
       );
       todayRow = rows[0] ?? null;
     }
-    const timeOff = officer ? await portalTimeOff(access, officer.id, today) : null;
+    const timeOff = officer && !acting ? await portalTimeOff(access, officer.id, today) : null;
     return {
+      ...(acting ? { actingAs: { id: acting.id, name: acting.name }, officerCaps: defaultCapsFor("officer") } : {}),
       ...(timeOff ? { timeOff } : {}),
       officers,
       officer,
@@ -527,13 +547,14 @@ export const getOfficerPortal = createServerFn({ method: "POST" })
       today,
       weekStart,
       todayRow,
-      linked: Boolean(access.officerId),
+      linked: acting ? true : Boolean(access.officerId),
       unassigned: false,
       calendar,
       overrides,
       // Shift commander of this officer's shift only; omitted for everyone else.
     };
-  });
+  }
+}
 
 /**
  * Upcoming (today onward, Central) pending + approved requests from everyone on
@@ -542,8 +563,18 @@ export const getOfficerPortal = createServerFn({ method: "POST" })
  */
 export const listShiftLeave = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
-  .handler(async ({ context }) => {
-    const access = await requireCap(context.userId, "viewShiftRequests");
+  .validator(z.object({ actingOfficerId: z.string().min(1).optional() }).optional())
+  .handler(({ data, context }) => listShiftLeaveFor(context.userId, data));
+
+export async function listShiftLeaveFor(userId: string, data?: { actingOfficerId?: string }) {
+  const context = { userId };
+  {
+    const { resolveActingOfficer } = await import("@/lib/act-as.server");
+    const acting = await resolveActingOfficer(context.userId, data?.actingOfficerId);
+    const access = acting ? null : await requireCap(context.userId, "viewShiftRequests");
+    if (acting && !defaultCapsFor("officer").viewShiftRequests) {
+      return { today: todayISO(), requests: [] };
+    }
     const shift = await currentShiftFor(context.userId);
     const today = todayISO();
     const officers = await loadOfficers(shift.id);
@@ -579,10 +610,11 @@ export const listShiftLeave = createServerFn({ method: "POST" })
           endDate: r.end_date,
           kind: r.kind as RequestKind,
           status: r.status as "pending" | "approved",
-          mine: Boolean(access.officerId) && r.officer_id === access.officerId,
+          mine: acting ? r.officer_id === acting.id : Boolean(access?.officerId) && r.officer_id === access?.officerId,
         })),
     };
-  });
+  }
+}
 
 export const createRequest = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
@@ -593,11 +625,39 @@ export const createRequest = createServerFn({ method: "POST" })
       endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       kind: z.enum(["vacation", "sick", "training", "court", "other"]),
       reason: z.string().max(280),
+      actingOfficerId: z.string().min(1).optional(),
     }),
   )
-  .handler(async ({ data, context }) => {
+  .handler(({ data, context }) => createRequestFor(context.userId, data));
+
+export async function createRequestFor(
+  userId: string,
+  data: {
+    officerId: string;
+    startDate: string;
+    endDate: string;
+    kind: "vacation" | "sick" | "training" | "court" | "other";
+    reason: string;
+    actingOfficerId?: string;
+  },
+) {
+  const context = { userId };
+  {
+    const { resolveActingOfficer, actingRequestBlock, actingAudit } = await import("@/lib/act-as.server");
+    const acting = await resolveActingOfficer(context.userId, data.actingOfficerId);
+    const actingBlock = actingRequestBlock(acting, data.officerId);
+    if (actingBlock) throw new Error(actingBlock);
     const access = await accessFor(context.userId);
-    const block = requestForBlock({
+    const block = acting
+      ? requestForBlock({
+          caps: defaultCapsFor("officer"),
+          linkedOfficerId: acting.id,
+          officerId: data.officerId,
+          officer: await officerPlacement(data.officerId),
+          actorAgencyId: null,
+          actorShiftId: acting.shiftId,
+        })
+      : requestForBlock({
       caps: access.caps,
       linkedOfficerId: access.officerId,
       officerId: data.officerId,
@@ -617,17 +677,27 @@ export const createRequest = createServerFn({ method: "POST" })
       returning id
     `;
     const id = Number(rows[0]?.id);
+    const base = `Requested ${data.kind} ${data.startDate}${data.endDate !== data.startDate ? ` to ${data.endDate}` : ""}`;
+    const audit = await actingAudit(context.userId, acting, base);
     await recordOffAudit({
       entityType: "request",
       entityId: id,
       officerId: data.officerId,
       action: "created",
       actorUserId: context.userId,
-      after: { status: "pending", kind: data.kind, startDate: data.startDate, endDate: data.endDate },
-      summary: `Requested ${data.kind} ${data.startDate}${data.endDate !== data.startDate ? ` to ${data.endDate}` : ""}`,
+      actorName: audit.actorName,
+      after: {
+        status: "pending",
+        kind: data.kind,
+        startDate: data.startDate,
+        endDate: data.endDate,
+        ...(audit.actingAs ? { actingAs: audit.actingAs } : {}),
+      },
+      summary: audit.summary,
     });
     return { id };
-  });
+  }
+}
 
 type CalendarOutcome = {
   /** True when the leave is on Google Calendar (written now or earlier). */
@@ -820,11 +890,19 @@ export const retryLeaveCalendar = createServerFn({ method: "POST" })
 
 export const cancelMyRequest = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
-  .validator(z.object({ id: z.number().int() }))
-  .handler(async ({ data, context }) => {
+  .validator(z.object({ id: z.number().int(), actingOfficerId: z.string().min(1).optional() }))
+  .handler(({ data, context }) => cancelMyRequestFor(context.userId, data));
+
+export async function cancelMyRequestFor(userId: string, data: { id: number; actingOfficerId?: string }) {
+  const context = { userId };
+  {
+    const { resolveActingOfficer, actingAudit } = await import("@/lib/act-as.server");
+    const acting = await resolveActingOfficer(context.userId, data.actingOfficerId);
     const access = await accessFor(context.userId);
-    const isSupervisor = Boolean(access.caps.approveRequests);
-    const isOwner = Boolean(access.officerId);
+    // While acting, officer rules only: may cancel the acting officer's own pending request.
+    const isSupervisor = !acting && Boolean(access.caps.approveRequests);
+    const isOwner = acting ? true : Boolean(access.officerId);
+    const ownOfficerId = acting ? acting.id : access.officerId;
     if (!isSupervisor && !isOwner) {
       throw new Error("Link your deputy profile before cancelling a request.");
     }
@@ -839,7 +917,7 @@ export const cancelMyRequest = createServerFn({ method: "POST" })
     `;
     const row = existing[0];
     if (!row) throw new Error("Request not found.");
-    if (!isSupervisor && row.officer_id !== access.officerId) {
+    if (!isSupervisor && row.officer_id !== ownOfficerId) {
       throw new Error("You can only cancel your own requests.");
     }
     if (row.status !== "pending") {
@@ -848,18 +926,22 @@ export const cancelMyRequest = createServerFn({ method: "POST" })
     await sql`
       update time_off_requests set status = 'cancelled' where id = ${data.id}
     `;
+    const cancelBase = `Cancelled pending ${row.kind} ${row.start_date}${row.end_date !== row.start_date ? ` to ${row.end_date}` : ""}`;
+    const cancelAudit = await actingAudit(context.userId, acting, cancelBase);
     await recordOffAudit({
       entityType: "request",
       entityId: data.id,
       officerId: row.officer_id,
       action: "cancelled",
       actorUserId: context.userId,
+      actorName: cancelAudit.actorName,
       before: { status: row.status },
-      after: { status: "cancelled" },
-      summary: `Cancelled pending ${row.kind} ${row.start_date}${row.end_date !== row.start_date ? ` to ${row.end_date}` : ""}`,
+      after: { status: "cancelled", ...(cancelAudit.actingAs ? { actingAs: cancelAudit.actingAs } : {}) },
+      summary: cancelAudit.summary.replace("submitted by", "cancelled by"),
     });
     return { ok: true as const };
-  });
+  }
+}
 
 export const callInLeave = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
