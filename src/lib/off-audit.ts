@@ -55,6 +55,8 @@ export async function recordOffAudit(input: {
   shiftId?: string | null;
   action: OffAuditAction;
   actorUserId: string;
+  /** Overrides the stored actor name (owner acting as an officer). */
+  actorName?: string;
   before?: unknown;
   after?: unknown;
   summary?: string;
@@ -67,7 +69,7 @@ export async function recordOffAudit(input: {
        values ($1, $2, $3,
          coalesce($4, (select shift_id from officers where id = $3)),
          $5, $6::text,
-         coalesce((select name from staff_accounts where user_id = $6::text limit 1), ''),
+         coalesce($10::text, (select name from staff_accounts where user_id = $6::text limit 1), ''),
          $7::jsonb, $8::jsonb, $9)`,
       [
         input.entityType,
@@ -79,6 +81,7 @@ export async function recordOffAudit(input: {
         input.before === undefined ? null : JSON.stringify(input.before),
         input.after === undefined ? null : JSON.stringify(input.after),
         input.summary ?? "",
+        input.actorName ?? null,
       ],
     );
   } catch (err) {
@@ -148,6 +151,37 @@ export async function loadAuditStamps(
     if (!isMissing(err)) throw err;
   }
   return out;
+}
+
+/**
+ * "Submitted by <actor> (acting as <officer>)" for requests the owner filed
+ * while acting as an officer. Shown to approvers on the Requests page, so an
+ * acting request is never mistaken for the officer's own.
+ */
+export async function withActingNotes<T extends { id: number }>(
+  entries: T[],
+): Promise<Array<T & { submittedBy?: string }>> {
+  if (!entries.length) return entries;
+  try {
+    const sql = await sqlNow();
+    const rows = (await sql.query(
+      `select distinct on (entity_id) entity_id, actor_name
+       from off_audit
+       where entity_type = 'request' and action = 'created'
+         and entity_id = any($1::text[]) and after ? 'actingAs'
+       order by entity_id, at asc, id asc`,
+      [entries.map((e) => String(e.id))],
+    )) as Array<{ entity_id: string; actor_name: string }>;
+    if (!rows.length) return entries;
+    const by = new Map(rows.map((r) => [r.entity_id, r.actor_name]));
+    return entries.map((e) => {
+      const who = by.get(String(e.id));
+      return who ? { ...e, submittedBy: `Submitted by ${who}` } : e;
+    });
+  } catch (err) {
+    if (!isMissing(err)) throw err;
+    return entries;
+  }
 }
 
 /** Attach `audit` stamps to entries when (and only when) the viewer may see them. */

@@ -10,6 +10,10 @@ import { isValidISODate } from "@/lib/dates";
 import { RedirectToSignIn } from "@/lib/auth/gates";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
 import { useMyAccess } from "@/lib/hooks";
+import { canActAsOfficer, ACT_AS_GONE } from "@/lib/act-as";
+import { useActAs } from "@/lib/act-as-client";
+import { ActAsBanner } from "@/components/act-as-banner";
+import { useEffect } from "react";
 
 type AskSearch = {
   start?: string;
@@ -30,15 +34,33 @@ function AskPage() {
   const [done, setDone] = useState(false);
   const { user, isPending } = useCurrentUserState();
   const access = useMyAccess();
+  const actAs = useActAs();
+  const actingId = canActAsOfficer(access.data) && actAs.ready ? actAs.actingId : null;
 
   const q = useQuery({
-    queryKey: ["officer-portal", access.data?.officerId],
-    queryFn: () => getOfficerPortal({ data: { officerId: access.data?.officerId ?? undefined } }),
+    queryKey: ["officer-portal", access.data?.officerId, actingId],
+    queryFn: () =>
+      getOfficerPortal({
+        data: {
+          officerId: actingId ?? access.data?.officerId ?? undefined,
+          actingOfficerId: actingId ?? undefined,
+        },
+      }),
     enabled: Boolean(user) && !access.isPending,
   });
 
   const officers = q.data?.officers ?? [];
-  const lockedId = access.data?.officerId ?? q.data?.officer?.id;
+  const actingAs = (q.data as (typeof q.data & { actingAs?: { id: string; name: string } }) | undefined)?.actingAs;
+  const acting = Boolean(actingId && actingAs);
+  const lockedId = acting ? actingAs?.id : (access.data?.officerId ?? q.data?.officer?.id);
+  const qError = q.error instanceof Error ? q.error.message : "";
+  useEffect(() => {
+    if (actingId && qError === ACT_AS_GONE) {
+      toast.error(qError);
+      void actAs.stop();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [actingId, qError]);
 
   if (isPending || (user && access.isPending)) {
     return (
@@ -63,6 +85,7 @@ function AskPage() {
           <Link to="/me">My watch</Link>
         </Button>
       </header>
+      {acting && actingAs ? <ActAsBanner name={actingAs.name} onStop={() => void actAs.stop()} /> : null}
       <div className="mx-auto w-full max-w-lg flex-1 px-4 py-6">
         {done ? (
           <div className="rounded-lg border border-border bg-card px-5 py-8 text-center">
@@ -102,7 +125,7 @@ function AskPage() {
                 initialStart={search.start}
                 initialEnd={search.end ?? search.start}
                 onSubmit={async (payload) => {
-                  await createRequest({ data: payload });
+                  await createRequest({ data: { ...payload, actingOfficerId: acting ? (actingId ?? undefined) : undefined } });
                   await queryClient.invalidateQueries({ queryKey: ["officer-portal"] });
                   setDone(true);
                   toast.success("Request submitted");

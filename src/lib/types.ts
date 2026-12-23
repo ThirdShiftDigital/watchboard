@@ -134,6 +134,8 @@ export type TimeOffRequest = {
   decidedAt?: string | null;
   /** "Marked off by" stamp — present ONLY for the shift commander of this shift (server-gated). */
   audit?: { markedBy: string; markedAt: string };
+  /** "Submitted by <owner> (acting as <officer>)" when the owner filed it while acting. */
+  submittedBy?: string;
 };
 
 /** Per-date exception to the standing RDO pattern (migrations/0014_duty_overrides.sql). */

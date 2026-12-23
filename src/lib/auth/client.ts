@@ -219,6 +219,12 @@ function waitForPopupToken(popup: Window): Promise<string | null> {
  * preview the local clear is sufficient, so it always resolves.
  */
 export async function signOut(redirectTo = "/"): Promise<void> {
+  // Owner "Act as officer" is a per-browser UI choice: never carry it to the next login.
+  try {
+    window.localStorage.removeItem("watchboard.actAsOfficerId");
+  } catch {
+    /* ignore */
+  }
   await runSignOut({
     livePreview: inLivePreview(),
     hasBearer: Boolean(getBearerToken()),

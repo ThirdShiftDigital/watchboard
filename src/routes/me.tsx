@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { CalendarDays, ChevronDown, Shield } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { PickerSheet } from "@/components/picker-sheet";
 import { RequestForm } from "@/components/request-form";
@@ -17,6 +17,9 @@ import { TimeOffTotalsCard } from "@/components/time-off-totals";
 import { cancelMyRequest, createRequest, getOfficerPortal, listShiftLeave } from "@/lib/fns";
 import { useMyAccess } from "@/lib/hooks";
 import { useOfficerSession } from "@/lib/officer-session";
+import { canActAsOfficer, ACT_AS_GONE } from "@/lib/act-as";
+import { useActAs } from "@/lib/act-as-client";
+import { ActAsBanner } from "@/components/act-as-banner";
 import { linkMyOfficer } from "@/lib/staff";
 import { WEEKDAY_SHORT, kindLabel, rdoLabel, statusLabel, statusTone, zoneHint } from "@/lib/types";
 import { statusForOfficer } from "@/lib/watch-logic";
@@ -28,7 +31,11 @@ function OfficerPage() {
   const access = useMyAccess();
   const { officerId, ready, pick } = useOfficerSession();
   const linkedId = access.data?.officerId ?? null;
-  const activeId = linkedId ?? officerId;
+  const actAs = useActAs();
+  const mayAct = canActAsOfficer(access.data);
+  const actingId = mayAct && actAs.ready ? actAs.actingId : null;
+  const activeId = actingId ?? linkedId ?? officerId;
+  const [actPicking, setActPicking] = useState(false);
   const supervisorTo = access.data?.caps.viewBoard ? "/" : "/login";
   const supervisorSearch = access.data?.caps.viewBoard ? undefined : { switch: true };
   const today = todayISO();
@@ -38,16 +45,31 @@ function OfficerPage() {
   const [requesting, setRequesting] = useState(false);
 
   const portalQuery = useQuery({
-    queryKey: ["officer-portal", activeId],
-    queryFn: () => getOfficerPortal({ data: { officerId: activeId ?? undefined } }),
-    enabled: ready && Boolean(user) && !access.isPending && !access.data?.unassigned,
+    queryKey: ["officer-portal", activeId, actingId],
+    queryFn: () =>
+      getOfficerPortal({
+        data: { officerId: activeId ?? undefined, actingOfficerId: actingId ?? undefined },
+      }),
+    enabled: ready && actAs.ready && Boolean(user) && !access.isPending && !access.data?.unassigned,
   });
-  const canViewCalendar = Boolean(access.data?.caps.viewCalendar);
-  const canRequest = Boolean(access.data?.caps.submitRequests || access.data?.caps.approveRequests);
-  const canSeeShiftLeave = Boolean(access.data?.caps.viewShiftRequests);
+  const portalActing = portalQuery.data as
+    | (typeof portalQuery.data & {
+        actingAs?: { id: string; name: string };
+        officerCaps?: import("@/lib/access").Caps;
+      })
+    | undefined;
+  const acting = Boolean(actingId && portalActing?.actingAs);
+  const actingCaps = portalActing?.officerCaps;
+  const canViewCalendar = acting ? Boolean(actingCaps?.viewCalendar) : Boolean(access.data?.caps.viewCalendar);
+  const canRequest = acting
+    ? Boolean(actingCaps?.submitRequests)
+    : Boolean(access.data?.caps.submitRequests || access.data?.caps.approveRequests);
+  const canSeeShiftLeave = acting
+    ? Boolean(actingCaps?.viewShiftRequests)
+    : Boolean(access.data?.caps.viewShiftRequests);
   const shiftLeaveQuery = useQuery({
     queryKey: ["officer-portal", "shift-leave"],
-    queryFn: () => listShiftLeave(),
+    queryFn: () => listShiftLeave({ data: actingId ? { actingOfficerId: actingId } : undefined }),
     enabled: ready && Boolean(user) && canSeeShiftLeave,
   });
 
@@ -62,7 +84,17 @@ function OfficerPage() {
   }) | undefined;
   const overrides = portal?.overrides ?? [];
   const timeOff = portal?.timeOff;
-  const locked = Boolean(linkedId);
+  const locked = Boolean(linkedId) || acting;
+
+  // Acting officer gone (removed, or the owner switched shifts): stop acting.
+  const portalError = portalQuery.error instanceof Error ? portalQuery.error.message : "";
+  useEffect(() => {
+    if (actingId && portalError === ACT_AS_GONE) {
+      toast.error(portalError);
+      void actAs.stop();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [actingId, portalError]);
 
   const week = useMemo(() => {
     if (!officer) return [];
@@ -84,7 +116,7 @@ function OfficerPage() {
     kind: "vacation" | "sick" | "training" | "court" | "other";
     reason: string;
   }) {
-    await createRequest({ data: payload });
+    await createRequest({ data: { ...payload, actingOfficerId: actingId ?? undefined } });
     await queryClient.invalidateQueries({ queryKey: ["officer-portal"] });
     setRequesting(false);
     toast.success("Request submitted — waiting on a supervisor");
@@ -92,7 +124,7 @@ function OfficerPage() {
 
   async function cancelRequest(id: number) {
     try {
-      await cancelMyRequest({ data: { id } });
+      await cancelMyRequest({ data: { id, actingOfficerId: actingId ?? undefined } });
       await queryClient.invalidateQueries({ queryKey: ["officer-portal"] });
       toast.success("Request cancelled");
     } catch (err) {
@@ -151,7 +183,21 @@ function OfficerPage() {
         <UserButton />
       </header>
 
+      {acting && portalActing?.actingAs ? (
+        <ActAsBanner name={portalActing?.actingAs?.name ?? ""} onStop={() => void actAs.stop()} />
+      ) : null}
+
       <main className="mx-auto w-full max-w-lg flex-1 px-4 py-5 pb-16">
+        {mayAct && !acting && !unassigned ? (
+          <button
+            type="button"
+            onClick={() => setActPicking(true)}
+            className="mb-4 flex min-h-[40px] w-full items-center justify-between rounded-lg border border-border bg-card px-4 py-2 text-left text-sm"
+          >
+            <span>Act as officer</span>
+            <span className="text-xs text-muted">Pick an officer on this shift</span>
+          </button>
+        ) : null}
         <InstallAppButton className="mb-4 w-full" />
         {unassigned ? (
           <div className="rounded-lg border border-border bg-card px-5 py-8 text-center">
@@ -350,6 +396,23 @@ function OfficerPage() {
           />
         ) : null}
       </main>
+
+      {actPicking && mayAct ? (
+        <PickerSheet
+          title="Act as officer"
+          options={officers.map((o) => ({
+            id: o.id,
+            label: o.name,
+            hint: `Unit ${o.unit} · ${rdoLabel(o.rdoDays)}`,
+          }))}
+          value={actingId ?? ""}
+          onChange={(id) => {
+            setActPicking(false);
+            void actAs.start(id);
+          }}
+          onClose={() => setActPicking(false)}
+        />
+      ) : null}
 
       {picking && !unassigned ? (
         <PickerSheet
