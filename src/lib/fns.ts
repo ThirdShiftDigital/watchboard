@@ -130,8 +130,15 @@ async function loadOfficers(shiftId: string) {
   `;
   const officers = sortRoster(applySeniority(rows.map(mapOfficer)));
   // Shift roster sort chosen by the shift's commander (unit number by default).
-  const { loadRosterSort } = await import("@/lib/roster-sort.server");
-  return sortRosterBy(officers, await loadRosterSort(shiftId));
+  // The sort is cosmetic: if anything about it fails, keep the previous order
+  // instead of failing the whole schedule / watch load.
+  try {
+    const { loadRosterSort } = await import("@/lib/roster-sort.server");
+    return sortRosterBy(officers, await loadRosterSort(shiftId));
+  } catch (err) {
+    console.error("[roster-sort] sort failed; using default order", err instanceof Error ? err.message.slice(0, 200) : String(err));
+    return officers;
+  }
 }
 
 async function loadRequests(shiftId: string) {
@@ -1488,10 +1495,17 @@ export const returnToDuty = createServerFn({ method: "POST" })
   .handler(({ data, context }) => returnToDutyFor(context.userId, data));
 
 async function rosterSortAllowed(userId: string, shift: { id: string; agencyId?: string }) {
-  const { rosterSortActor } = await import("@/lib/roster-sort.server");
-  const { canSetRosterSort } = await import("@/lib/roster-sort");
-  if (!shift.id) return false;
-  return canSetRosterSort(await rosterSortActor(userId), { id: shift.id, agencyId: shift.agencyId ?? null });
+  // Only decides whether to show the commander's sort picker. A failure here
+  // must never fail getSchedule (which would blank the schedule page).
+  try {
+    const { rosterSortActor } = await import("@/lib/roster-sort.server");
+    const { canSetRosterSort } = await import("@/lib/roster-sort");
+    if (!shift.id) return false;
+    return canSetRosterSort(await rosterSortActor(userId), { id: shift.id, agencyId: shift.agencyId ?? null });
+  } catch (err) {
+    console.error("[roster-sort] commander check failed; hiding the sort picker", err instanceof Error ? err.message.slice(0, 200) : String(err));
+    return false;
+  }
 }
 
 export const ROSTER_SORT_DENIED = "Only the shift commander can change the roster sort.";
