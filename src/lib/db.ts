@@ -89,20 +89,15 @@ function createNeonSql(): Promise<Sql> {
   globalRef.__pgSqlPromise__ ??= (async () => {
     // Regular Postgres driver: node-postgres (`pg`) — works directly with Neon's
     // pooled endpoint. One pool per process; warm serverless instances reuse it.
-    const { Pool, types } = await import("pg");
+    const { types } = await import("pg");
     types.setTypeParser(OID_INT8, Number);
     types.setTypeParser(OID_DATE, identity);
     types.setTypeParser(OID_INTERVAL, identity);
-    // Supabase session-mode pooler caps clients (often pool_size 15). Netlify
-    // spins many function instances — keep each process tiny so we do not
-    // exhaust the shared session pool (EMAXCONNSESSION).
-    const pool = new Pool({
-      connectionString: databaseUrl,
-      max: 3,
-      idleTimeoutMillis: 5_000,
-      connectionTimeoutMillis: 15_000,
-      allowExitOnIdle: true,
-    });
+    // One small shared pool per server instance, also used by Better Auth
+    // (max 1-2 via DB_POOL_MAX, default 2) so we don't exhaust the Supabase
+    // session pooler (EMAXCONNSESSION).
+    const { getSharedPgPool } = await import("./pg-pool");
+    const pool = getSharedPgPool(databaseUrl!);
     return toSql(async <T>(text: string, params: unknown[]) => {
       const res = await pool.query(text, params);
       return res.rows as T[];
