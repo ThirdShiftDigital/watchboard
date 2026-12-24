@@ -161,37 +161,78 @@ export async function ensureShifts() {
   }
 }
 
-/** Shifts for one agency, or every shift when `agencyId` is omitted. "" (no agency) lists none. */
+/**
+ * Postgres 42703 undefined_column naming roster_sort: the 0017 column is not
+ * there yet (deploy-time migration skipped, e.g. pool exhaustion, and the
+ * startup ensure has not added it). Shift reads then fall back to no column,
+ * which mapShift treats as unit order.
+ */
+function isMissingRosterSortColumn(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  const msg = err instanceof Error ? err.message : String(err);
+  return (code === "42703" || /does not exist/i.test(msg)) && /roster_sort/i.test(msg);
+}
+
+/** Shifts for one agency, or every shift when agencyId is omitted. Empty agency lists none. */
 export async function listShiftRows(agencyId?: string): Promise<Shift[]> {
   if (agencyId === "") return [];
   await ensureShifts();
   const { getSql } = await import("@/lib/db");
   const sql = await getSql();
-  const rows = agencyId
-    ? await sql<ShiftRow>`
+  try {
+    const rows = agencyId
+      ? await sql<ShiftRow>`
         select id, name, start_time, end_time, effective_date, min_working, zone_order, calendar_feed_url, agency_id, google_calendar, roster_sort
         from shifts
         where agency_id = ${agencyId} or agency_id is null
         order by start_time asc, name asc
       `
-    : await sql<ShiftRow>`
+      : await sql<ShiftRow>`
         select id, name, start_time, end_time, effective_date, min_working, zone_order, calendar_feed_url, agency_id, google_calendar, roster_sort
         from shifts
         order by start_time asc, name asc
       `;
-  return rows.map(mapShift);
+    return rows.map(mapShift);
+  } catch (err) {
+    if (!isMissingRosterSortColumn(err)) throw err;
+    console.error("[roster-sort] shifts.roster_sort missing; listing shifts without it (unit order)");
+    const rows = agencyId
+      ? await sql<ShiftRow>`
+        select id, name, start_time, end_time, effective_date, min_working, zone_order, calendar_feed_url, agency_id, google_calendar
+        from shifts
+        where agency_id = ${agencyId} or agency_id is null
+        order by start_time asc, name asc
+      `
+      : await sql<ShiftRow>`
+        select id, name, start_time, end_time, effective_date, min_working, zone_order, calendar_feed_url, agency_id, google_calendar
+        from shifts
+        order by start_time asc, name asc
+      `;
+    return rows.map(mapShift);
+  }
 }
 
 export async function loadShift(id: string): Promise<Shift | null> {
   await ensureShifts();
   const { getSql } = await import("@/lib/db");
   const sql = await getSql();
-  const rows = await sql<ShiftRow>`
-    select id, name, start_time, end_time, effective_date, min_working, zone_order, calendar_feed_url, agency_id, google_calendar, roster_sort
-    from shifts
-    where id = ${id}
-  `;
-  return rows[0] ? mapShift(rows[0]) : null;
+  try {
+    const rows = await sql<ShiftRow>`
+      select id, name, start_time, end_time, effective_date, min_working, zone_order, calendar_feed_url, agency_id, google_calendar, roster_sort
+      from shifts
+      where id = ${id}
+    `;
+    return rows[0] ? mapShift(rows[0]) : null;
+  } catch (err) {
+    if (!isMissingRosterSortColumn(err)) throw err;
+    console.error("[roster-sort] shifts.roster_sort missing; loading shift without it (unit order)");
+    const rows = await sql<ShiftRow>`
+      select id, name, start_time, end_time, effective_date, min_working, zone_order, calendar_feed_url, agency_id, google_calendar
+      from shifts
+      where id = ${id}
+    `;
+    return rows[0] ? mapShift(rows[0]) : null;
+  }
 }
 
 export async function activeShiftIdFor(userId: string): Promise<string> {
