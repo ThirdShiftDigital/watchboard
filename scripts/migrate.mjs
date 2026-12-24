@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import pg from "pg";
 import { pendingMigrations } from "./migration-plan.mjs";
+import { migratorPoolOptions } from "./pg-pool-options.mjs";
 
 // Netlify sets CONTEXT on every build (production, deploy-preview, branch-deploy, dev).
 // Deploy previews and branch deploys share the production DATABASE_URL, so only the
@@ -39,6 +40,52 @@ if (!databaseUrl) {
 
 const migrationsDir = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function isPoolExhausted(err) {
+  const code = err?.code;
+  const message = String(err?.message || err || "");
+  return (
+    /EMAXCONNSESSION|max clients reached|remaining connection slots|timeout exceeded when trying to connect/i.test(
+      message,
+    ) ||
+    code === "53300" || // too_many_connections
+    code === "57P03" // cannot_connect_now
+  );
+}
+
+/** Connect, retrying a few times when the pooler is temporarily full. */
+async function connectWithRetry(pool, attempts = 4) {
+  for (let i = 1; ; i += 1) {
+    try {
+      return await pool.connect();
+    } catch (err) {
+      if (i >= attempts || !isPoolExhausted(err)) throw err;
+      const wait = 2000 * i;
+      console.warn(
+        `[migrate] database pool busy (attempt ${i}/${attempts}): ${err?.message || err} — retrying in ${wait / 1000}s`,
+      );
+      await sleep(wait);
+    }
+  }
+}
+
+function loudSkipBanner(reason) {
+  const line = "!".repeat(78);
+  console.error(
+    [
+      "",
+      line,
+      "!! [migrate] MIGRATIONS WERE NOT APPLIED — " + reason,
+      "!! The deploy continues, so the new app code may run against an OLD schema.",
+      "!! Check: select name, applied_at from _migrations order by name;",
+      "!! Then apply any missing files from migrations/ in the Supabase SQL editor.",
+      line,
+      "",
+    ].join("\n"),
+  );
+}
+
 async function main() {
   let entries;
   try {
@@ -53,8 +100,17 @@ async function main() {
     return;
   }
 
-  const pool = new pg.Pool({ connectionString: databaseUrl, max: 1 });
-  const client = await pool.connect();
+  const pool = new pg.Pool(migratorPoolOptions(databaseUrl));
+  pool.on("error", (err) => {
+    console.error("[migrate] idle client error:", err?.message || err);
+  });
+  let client;
+  try {
+    client = await connectWithRetry(pool);
+  } catch (err) {
+    await pool.end().catch(() => {});
+    throw err;
+  }
   try {
     await client.query(
       "CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
@@ -113,10 +169,10 @@ main().catch((err) => {
     code === "ETIMEDOUT" ||
     poolExhausted
   ) {
-    console.error(
+    loudSkipBanner(
       poolExhausted
-        ? "[migrate] database pool exhausted (session mode) — continuing build. Cap app pool clients and/or switch DATABASE_URL to the transaction pooler (:6543)."
-        : "[migrate] network error talking to DATABASE_URL — continuing build. Use a Supabase pooler URI (IPv4) for Netlify, and/or apply migrations in the Supabase SQL editor.",
+        ? "database pool exhausted (session mode)"
+        : "network error talking to DATABASE_URL",
     );
     process.exit(0);
   }
